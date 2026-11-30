@@ -53,26 +53,52 @@ def release_batch(chunks):
     for c in chunks:
         supabase_rpc("release_chunk", {"p_chunk": c})
 
+# Word-level timings are used when the voice supports them. If the service sends no
+# WordBoundary events at all, we switch to sentence timings (and remember that).
+USE_WORD_BOUNDARY = True
+
+class NoWordBoundary(Exception):
+    pass
+
+async def stream_chunk(chunk_text, boundary, tmp_path):
+    """Stream one chunk: write the mp3 and return (events, total_audio_bytes).
+    Each event is {offset_ms, duration_ms, text}; offsets are on the real audio timeline."""
+    events = []
+    audio_bytes = 0
+    communicate = edge_tts.Communicate(chunk_text, VOICE, boundary=boundary)
+    with open(tmp_path, "wb") as f:
+        async for item in communicate.stream():
+            kind = item.get("type")
+            if kind == "audio":
+                f.write(item["data"])
+                audio_bytes += len(item["data"])
+            elif kind == boundary:
+                events.append({
+                    "offset_ms": round(item["offset"] / 10_000, 1),
+                    "duration_ms": round(item["duration"] / 10_000, 1),
+                    "text": item.get("text", "").strip(),
+                })
+    if audio_bytes == 0:
+        raise RuntimeError("no audio received")
+    if boundary == "WordBoundary" and not events and any(c.isalnum() for c in chunk_text):
+        raise NoWordBoundary()
+    return events, audio_bytes
+
 async def generate_with_timings(idx, chunk_text, out_path, json_path):
-    """New method: stream the speech, save the mp3 AND the sentence timings.
+    """Stream the speech, save the mp3 AND the word (or sentence) timings.
     Returns True on success, False on any problem (caller then uses the old method)."""
+    global USE_WORD_BOUNDARY
     tmp_path = out_path + ".tmp"
     try:
-        sentences = []
-        communicate = edge_tts.Communicate(chunk_text, VOICE)
-        with open(tmp_path, "wb") as f:
-            async for item in communicate.stream():
-                kind = item.get("type")
-                if kind == "audio":
-                    f.write(item["data"])
-                elif kind == "SentenceBoundary":
-                    sentences.append({
-                        "offset_ms": item["offset"] // 10_000,
-                        "duration_ms": item["duration"] // 10_000,
-                        "tts_text": item.get("text", "").strip(),
-                    })
-        if not os.path.exists(tmp_path) or os.path.getsize(tmp_path) == 0:
-            raise RuntimeError("no audio received")
+        mode = "word" if USE_WORD_BOUNDARY else "sentence"
+        try:
+            events, audio_bytes = await stream_chunk(
+                chunk_text, "WordBoundary" if mode == "word" else "SentenceBoundary", tmp_path)
+        except NoWordBoundary:
+            print(f"  ⚠️  Chunk {idx}: no word timings from the service, using sentence timings")
+            USE_WORD_BOUNDARY = False
+            mode = "sentence"
+            events, audio_bytes = await stream_chunk(chunk_text, "SentenceBoundary", tmp_path)
         os.replace(tmp_path, out_path)
     except Exception as e:
         print(f"  ⚠️  Chunk {idx}: timing method failed ({e}), using fallback")
@@ -85,10 +111,15 @@ async def generate_with_timings(idx, chunk_text, out_path, json_path):
 
     # Save timings. If this fails, the audio is still fine (subtitles will use the old method).
     try:
-        if sentences:
+        if events:
             tmp_json = json_path + ".tmp"
             with open(tmp_json, "w", encoding="utf-8") as jf:
-                json.dump({"sentences": sentences}, jf)
+                json.dump({
+                    "mode": mode,
+                    "events": events,
+                    # edge-tts audio is 48 kbps CBR mp3 -> 6 bytes per millisecond
+                    "audio_ms": round(audio_bytes / 6.0, 1),
+                }, jf)
             os.replace(tmp_json, json_path)
     except Exception as e:
         print(f"  ⚠️  Chunk {idx}: could not save timings: {e}")
