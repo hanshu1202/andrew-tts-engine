@@ -12,11 +12,12 @@ LINES_PER_ENTRY = 2
 CONCURRENCY = 8
 MAX_RETRIES = 3
 GAP_MS = 0
-AVG_MS_PER_WORD = 350
+AVG_MS_PER_WORD = 385      # measured on real edge-tts audio (~155 words/min); last-resort guess only
 MAX_PAUSE_MS = 700         # a pause longer than this always starts a new subtitle
 MIN_ENTRY_MS = 500         # very short subtitles are held up to this long (never past the next one)
 SCALE_TOLERANCE = 0.03     # per-chunk timing correction is only applied inside +/-3%
-MAX_BOUNDARY_FIX_MS = 100  # max per-chunk correction taken from the merged audio length
+MERGED_TOLERANCE = 0.03    # merged-audio length is used to correct the clock when within +/-3%
+BYTES_PER_MS_48K = 6.0     # 48 kbps CBR mp3 = 6000 bytes per second
 
 # Extra "pause weight" (in characters) that punctuation adds. Only used when we have
 # sentence timings and must estimate where each word falls inside the sentence.
@@ -33,15 +34,55 @@ def fmt_time(ms):
     return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
 
 
-def get_real_duration_ms(file_path):
-    """Exact duration of a chunk by decoding it (this is what the merged audio really plays)."""
-    if not os.path.exists(file_path):
+_duration_problems = []
+
+
+def _ffprobe_duration_ms(file_path):
+    try:
+        out = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+             "-of", "default=noprint_wrappers=1:nokey=1", file_path],
+            capture_output=True, text=True, timeout=300)
+        val = float(out.stdout.strip())
+        if val > 0:
+            return val * 1000.0
+        raise ValueError(out.stderr.strip() or "empty ffprobe output")
+    except Exception as e:
+        _duration_problems.append(f"ffprobe: {e}")
         return None
+
+
+def _pydub_duration_ms(file_path):
     try:
         from pydub import AudioSegment
         return float(len(AudioSegment.from_file(file_path)))
-    except Exception:
+    except Exception as e:
+        _duration_problems.append(f"pydub: {type(e).__name__}: {e}")
         return None
+
+
+def get_real_duration_ms(file_path):
+    """Length of a chunk exactly as it plays inside the merged audio.
+    Tries ffprobe, then pydub, then file size (edge-tts audio is 48 kbps CBR mp3, so the size
+    gives the exact length). Returns (milliseconds, method) or (None, None) if the file is missing.
+    It never falls back to a word-count guess here, because that guess drifts."""
+    if not os.path.exists(file_path):
+        return None, None
+    size_ms = os.path.getsize(file_path) / BYTES_PER_MS_48K
+    d = _ffprobe_duration_ms(file_path)
+    if d:
+        method = "ffprobe"
+    else:
+        d = _pydub_duration_ms(file_path)
+        method = "pydub" if d else None
+    if d is None:
+        return size_ms, "file size"
+    if size_ms > 0 and abs(d - size_ms) / size_ms > 0.01:
+        # The tools disagree with the file size by >1%: the file is not plain 48 kbps CBR
+        # (or part of it could not be decoded). Keep the tool value but flag it.
+        _duration_problems.append(
+            f"{os.path.basename(file_path)}: {method} says {d/1000:.1f}s, file size says {size_ms/1000:.1f}s")
+    return d, method
 
 
 def get_container_duration_ms(file_path):
@@ -219,6 +260,9 @@ def build_entries(words):
     max_words = WORDS_PER_LINE * LINES_PER_ENTRY
     groups, cur = [], []
     for w in words:
+        if cur and not any(c.isalnum() for c in w["text"]):
+            cur.append(w)  # a lone "..." or quote mark always stays with the words before it
+            continue
         if cur:
             gap = w["s"] - cur[-1]["e"]
             if len(cur) >= max_words or gap > MAX_PAUSE_MS or ends_sentence(cur[-1]["text"]):
@@ -307,28 +351,40 @@ async def main():
 
     # Real length of every chunk (this is what the merged audio really plays)
     real_ms = {}
+    methods = {}
     for idx, mode, events, audio_ms, text in results:
-        d = get_real_duration_ms(f"{OUTPUT_DIR}/chunk_{idx:05d}.mp3")
+        d, method = get_real_duration_ms(f"{OUTPUT_DIR}/chunk_{idx:05d}.mp3")
         if d is None:
-            print(f"  Warning: Chunk {idx}: cannot read audio length - using estimate")
-            d = float(max(len(text.split()) * AVG_MS_PER_WORD, 500))
+            if events:
+                d = max(float(e["offset_ms"]) + float(e["duration_ms"]) for e in events)
+                method = "timings"
+            else:
+                d = float(max(len(text.split()) * AVG_MS_PER_WORD, 500))
+                method = "estimate"
+            print(f"  Warning: Chunk {idx}: audio file unreadable - length taken from {method}")
         real_ms[idx] = d
+        methods[method] = methods.get(method, 0) + 1
+    print("  Chunk lengths read by: " + ", ".join(f"{k} x{v}" for k, v in sorted(methods.items())))
+    if _duration_problems:
+        print(f"  Note: {len(_duration_problems)} problem(s) reading lengths; first: {_duration_problems[0]}")
 
-    # Compare with the real merged audio and spread any tiny difference over the chunk joins
-    boundary_fix = 0.0
+    # The merged audio is the real timeline. Compare it with the sum of the chunks and, if they
+    # differ slightly, spread the difference over all chunks so the END of the video lines up too.
+    step_scale = 1.0
     merged_files = sorted(glob.glob(os.path.join(AUDIO_DIR, "*.mp3")))
+    sum_ms = sum(real_ms.values()) + GAP_MS * total
     if merged_files:
         merged_ms = get_container_duration_ms(merged_files[0])
-        sum_ms = sum(real_ms.values()) + GAP_MS * total
         if merged_ms:
             diff = merged_ms - sum_ms
-            per_chunk = diff / total
             print(f"  Audio check: merged {merged_ms/1000:.2f}s vs chunks {sum_ms/1000:.2f}s "
                   f"(difference {diff/1000:+.3f}s over {total} chunks)")
-            if abs(per_chunk) <= MAX_BOUNDARY_FIX_MS:
-                boundary_fix = per_chunk
+            ratio = merged_ms / sum_ms if sum_ms > 0 else 1.0
+            if abs(ratio - 1.0) <= MERGED_TOLERANCE:
+                step_scale = ratio
             else:
-                print("  Warning: difference is too large to be a join effect - not correcting")
+                print("  WARNING: chunks and merged audio differ by more than "
+                      f"{MERGED_TOLERANCE*100:.0f}% - subtitle clock NOT corrected, check the audio step")
 
     # Place every word on the final timeline
     words = []
@@ -362,7 +418,7 @@ async def main():
                 words.append({"text": w, "s": None, "e": None})
             else:
                 words.append({"text": w, "s": clock_ms + t[0] * scale, "e": clock_ms + t[1] * scale})
-        clock_ms += real + GAP_MS + boundary_fix
+        clock_ms += (real + GAP_MS) * step_scale
 
     # Words with no sound of their own (e.g. a lone dash) borrow a neighbour's time
     last_end = None
