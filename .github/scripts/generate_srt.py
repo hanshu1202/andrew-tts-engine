@@ -18,6 +18,14 @@ MIN_ENTRY_MS = 500         # very short subtitles are held up to this long (neve
 SCALE_TOLERANCE = 0.03     # per-chunk timing correction is only applied inside +/-3%
 MERGED_TOLERANCE = 0.03    # merged-audio length is used to correct the clock when within +/-3%
 BYTES_PER_MS_48K = 6.0     # 48 kbps CBR mp3 = 6000 bytes per second
+# --- anchoring to the real audio ---
+ANCHOR_ENABLED = True
+ANCHOR_NOISE_DB = -38      # level below which the audio counts as silence
+ANCHOR_MIN_PAUSE = 0.30    # shortest silence (seconds) that is detected
+ANCHOR_CAND_GAP = 0.35     # a word after a gap this long (seconds) should start right after a silence
+ANCHOR_BLOCK = 10          # words-after-pauses checked together (about 40-60 seconds of speech)
+ANCHOR_WINDOW = 4.0        # how far (seconds) a block may move from the previous block's position
+ANCHOR_TOL = 0.07          # a match must be within 70 ms
 
 # Extra "pause weight" (in characters) that punctuation adds. Only used when we have
 # sentence timings and must estimate where each word falls inside the sentence.
@@ -183,6 +191,62 @@ def build_char_times(events, use_weights):
             c_start.append(s)
             c_end.append(t0 + acc / total * dur)
     return "".join(ev_norm), c_start, c_end
+
+
+def detect_silence_ends(audio_path):
+    """Times (seconds) where speech starts again after a pause, measured on the real merged audio."""
+    try:
+        proc = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-nostats", "-vn", "-i", audio_path, "-af",
+             f"silencedetect=noise={ANCHOR_NOISE_DB}dB:d={ANCHOR_MIN_PAUSE}", "-f", "null", "-"],
+            capture_output=True, text=True, timeout=3 * 3600)
+        ends = [float(m.group(1)) for m in re.finditer(r"silence_end:\s*([0-9.]+)", proc.stderr)]
+        return sorted(ends)
+    except Exception as e:
+        print(f"  Warning: silence detection failed: {e}")
+        return []
+
+
+def _block_shift(cands, ends, pred, window, step=0.01, tol=ANCHOR_TOL):
+    """Find the shift (seconds) that lines most of `cands` up with real silence ends."""
+    n = len(cands)
+    nsteps = int(round(2 * window / step)) + 1
+    base = pred - window
+    scores = [0] * nsteps
+    for c in cands:
+        i = bisect.bisect_left(ends, c + base - tol)
+        hi = c + pred + window + tol
+        while i < len(ends) and ends[i] <= hi:
+            centre = ends[i] - c
+            k0 = max(int(round((centre - base - tol) / step)), 0)
+            k1 = min(int(round((centre - base + tol) / step)), nsteps - 1)
+            for k in range(k0, k1 + 1):
+                scores[k] += 1
+            i += 1
+    best = max(scores)
+    kb = min((k for k, s in enumerate(scores) if s == best),
+             key=lambda k: abs(base + k * step - pred))
+    d_best = base + kb * step
+    far = [s for k, s in enumerate(scores) if abs((k - kb) * step) > 0.4]
+    second = max(far) if far else 0
+    ok = best >= 0.5 * n and best >= 1.8 * max(second, 1)
+    return d_best, best, ok
+
+
+def track_shifts(cands, ends):
+    """cands: sorted word start times (seconds). Returns breakpoints [(time, shift_seconds), ...]
+    and (confident_blocks, total_blocks)."""
+    pred, out, good, total = 0.0, [], 0, 0
+    for i in range(0, len(cands), ANCHOR_BLOCK):
+        blk = cands[i:i + ANCHOR_BLOCK]
+        total += 1
+        if len(blk) >= 8:
+            d, _, ok = _block_shift(blk, ends, pred, ANCHOR_WINDOW)
+            if ok:
+                pred = d
+                good += 1
+        out.append((blk[0], pred))
+    return out, (good, total)
 
 
 def align_words(orig_words, events, use_weights):
@@ -386,10 +450,16 @@ async def main():
                 print("  WARNING: chunks and merged audio differ by more than "
                       f"{MERGED_TOLERANCE*100:.0f}% - subtitle clock NOT corrected, check the audio step")
 
+    if ANCHOR_ENABLED and merged_files and step_scale != 1.0:
+        # The real audio is used to place the words (see "Audio anchoring" below), so the overall
+        # stretch is not needed and would only distort the clock inside each block.
+        step_scale = 1.0
+
     # Place every word on the final timeline
     words = []
     clock_ms = 0.0
     approx_chunks = 0
+    prev_idx = set()
     for idx, mode, events, audio_ms, text in results:
         real = real_ms[idx]
         orig_words = text.split()
@@ -403,7 +473,9 @@ async def main():
         expected = float(audio_ms) if audio_ms else max(
             float(e["offset_ms"]) + float(e["duration_ms"]) for e in events)
         scale = 1.0
-        if expected > 0:
+        if expected > 0 and not audio_ms:
+            # Only stretch when the timings carry no length of their own; the saved length
+            # comes from the same stream as the audio, so then no stretching is needed.
             ratio = real / expected
             if abs(ratio - 1.0) <= SCALE_TOLERANCE:
                 scale = ratio
@@ -413,11 +485,25 @@ async def main():
         times, exact = align_words(orig_words, events, use_weights)
         if not exact:
             approx_chunks += 1
+        chunk_words = []
         for w, t in zip(orig_words, times):
             if t is None:
-                words.append({"text": w, "s": None, "e": None})
+                chunk_words.append({"text": w, "s": None, "e": None})
             else:
-                words.append({"text": w, "s": clock_ms + t[0] * scale, "e": clock_ms + t[1] * scale})
+                chunk_words.append({"text": w, "s": clock_ms + t[0] * scale, "e": clock_ms + t[1] * scale})
+        # The 5000-character split can cut a word in two; show it as one word
+        cut = idx * CHUNK_SIZE
+        if (idx > 0 and idx - 1 in prev_idx and chunk_words and words
+                and 0 < cut < len(full_text) and not full_text[cut - 1].isspace()
+                and not full_text[cut].isspace()):
+            head = chunk_words.pop(0)
+            words[-1]["text"] += head["text"]
+            if head["e"] is not None:
+                words[-1]["e"] = head["e"]
+                if words[-1]["s"] is None:
+                    words[-1]["s"] = head["s"]
+        words.extend(chunk_words)
+        prev_idx = {idx}
         clock_ms += (real + GAP_MS) * step_scale
 
     # Words with no sound of their own (e.g. a lone dash) borrow a neighbour's time
@@ -433,6 +519,34 @@ async def main():
             w["s"] = w["e"] = first_known
         else:
             break
+
+    # Line the subtitles up with the REAL audio. Chunk lengths and the speech service's offsets
+    # can be off by up to a few seconds in places, so check against the actual pauses in the
+    # merged audio and correct the position of the words block by block.
+    if ANCHOR_ENABLED and merged_files:
+        ends = detect_silence_ends(merged_files[0])
+        cands = []
+        for i in range(1, len(words)):
+            if words[i]["s"] - words[i - 1]["e"] >= ANCHOR_CAND_GAP * 1000:
+                cands.append(words[i]["s"] / 1000.0)
+        if len(ends) >= 50 and len(cands) >= 20:
+            breakpoints, (good, nblocks) = track_shifts(cands, ends)
+            bp_times = [b[0] for b in breakpoints]
+            shifts_ms = [b[1] * 1000.0 for b in breakpoints]
+            prev_s = 0.0
+            for w in words:
+                k = bisect.bisect_right(bp_times, w["s"] / 1000.0) - 1
+                sh = shifts_ms[max(k, 0)]
+                dur = max(w["e"] - w["s"], 0.0)
+                w["s"] = max(w["s"] + sh, prev_s)
+                w["e"] = w["s"] + dur
+                prev_s = w["s"]
+            print(f"  Audio anchoring: {len(ends)} pauses found; {good}/{nblocks} blocks matched confidently; "
+                  f"correction range {min(shifts_ms)/1000:+.2f}s to {max(shifts_ms)/1000:+.2f}s")
+            if good < 0.5 * nblocks:
+                print("  WARNING: fewer than half of the blocks matched the audio - sync may be unreliable")
+        else:
+            print(f"  Audio anchoring skipped (pauses found: {len(ends)}, anchor words: {len(cands)})")
 
     entries_raw = build_entries(words)
     if not entries_raw:
