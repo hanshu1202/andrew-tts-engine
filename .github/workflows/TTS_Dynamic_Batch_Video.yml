@@ -123,12 +123,18 @@ jobs:
           chmod +x .github/bin/ffmpeg
           echo "$(pwd)/.github/bin" >> $GITHUB_PATH
 
-      - name: Download all chunks
+      - name: Download all chunks (separate artifacts, no merge)
         uses: actions/download-artifact@v4
         with:
           pattern: chunks-worker-*
-          merge-multiple: true
-          path: output_chunks
+          path: raw_chunks
+
+      - name: Select one verified copy of every chunk
+        run: |
+          python3 .github/scripts/select_chunks.py \
+            --src raw_chunks \
+            --dst output_chunks \
+            --total ${{ needs.init.outputs.total_chunks }}
 
       - name: Merge chunks
         id: merge
@@ -151,6 +157,10 @@ jobs:
           echo "audio_file=$OUTPUT" >> $GITHUB_OUTPUT
           echo "audio_duration=$DURATION" >> $GITHUB_OUTPUT
           echo "✅ Merged into $OUTPUT (${DURATION}s)"
+
+      - name: Verify merged audio matches chunks
+        run: |
+          python3 .github/scripts/verify_merge.py output/${{ steps.merge.outputs.audio_file }} output_chunks
 
       - name: Upload audio artifact
         uses: actions/upload-artifact@v4
@@ -195,12 +205,18 @@ jobs:
           mkdir -p output
           python3 .github/scripts/generate_video.py
 
-      - name: Download all chunks
+      - name: Download all chunks (separate artifacts, no merge)
         uses: actions/download-artifact@v4
         with:
           pattern: chunks-worker-*
-          merge-multiple: true
-          path: output_chunks
+          path: raw_chunks
+
+      - name: Select one verified copy of every chunk (for subtitles)
+        run: |
+          python3 .github/scripts/select_chunks.py \
+            --src raw_chunks \
+            --dst output_chunks \
+            --total ${{ needs.init.outputs.total_chunks }}
 
       - name: Generate subtitles
         run: |
@@ -283,7 +299,6 @@ jobs:
               exit 1
             fi
             NOTES="🎵 Audio generated in ${{ github.event.inputs.mode }} mode"
-          fi
 
           gh release create "$TAG" "$FILE" \
             --repo hanshu1202/andrew-tts-audio \
