@@ -482,6 +482,14 @@ async def main():
             else:
                 print(f"  Warning: Chunk {idx}: timings differ from audio by {abs(ratio-1)*100:.1f}% - not stretching")
 
+        last_event_end = max(float(e["offset_ms"]) + float(e["duration_ms"]) for e in events)
+        if last_event_end > real + 8000:
+            print(f"  WARNING: chunk {idx} audio ({real/1000:.0f}s) is shorter than its speech timings "
+                  f"({last_event_end/1000:.0f}s) - this chunk's audio looks cut short")
+        elif audio_ms and abs(real - float(audio_ms)) > max(0.01 * float(audio_ms), 500):
+            print(f"  WARNING: chunk {idx} file is {real/1000:.1f}s but its timings were saved for "
+                  f"{float(audio_ms)/1000:.1f}s - the audio file and timings may be from different recordings")
+
         times, exact = align_words(orig_words, events, use_weights)
         if not exact:
             approx_chunks += 1

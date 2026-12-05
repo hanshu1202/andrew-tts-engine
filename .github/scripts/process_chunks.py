@@ -80,6 +80,13 @@ async def stream_chunk(chunk_text, boundary, tmp_path):
                 })
     if audio_bytes == 0:
         raise RuntimeError("no audio received")
+    if events:
+        last_end = max(e["offset_ms"] + e["duration_ms"] for e in events)
+        # audio is 48 kbps CBR = 6 bytes per millisecond. If it is much shorter than the speech
+        # timings the stream was cut off: never accept that as a finished chunk.
+        if audio_bytes / 6.0 + 8000 < last_end:
+            raise RuntimeError(
+                f"audio is cut short ({audio_bytes/6000:.0f}s of audio but timings run to {last_end/1000:.0f}s)")
     if boundary == "WordBoundary" and not events and any(c.isalnum() for c in chunk_text):
         raise NoWordBoundary()
     return events, audio_bytes
@@ -128,20 +135,24 @@ async def generate_with_timings(idx, chunk_text, out_path, json_path):
 async def process_chunk(idx, chunk_text):
     out_path = f"chunks/chunk_{str(idx).zfill(5)}.mp3"
     json_path = f"chunks/chunk_{str(idx).zfill(5)}.json"
+    # Preferred method: checked (audio must cover all of its timings). Retried before giving up on it.
     for attempt in range(3):
-        # Try the new method first (mp3 + sentence timings)
         if await generate_with_timings(idx, chunk_text, out_path, json_path):
             return idx
+        await asyncio.sleep(2 * (attempt + 1))
 
-        # Fallback: your original method (mp3 only)
+    # Last resort: the original command-line method (audio only, cannot be checked)
+    for attempt in range(2):
         try:
+            if os.path.exists(json_path):
+                os.remove(json_path)   # never leave timings that belong to a different recording
             cmd = ["edge-tts", "--voice", VOICE, "--text", chunk_text, "--write-media", out_path]
             proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
             await proc.communicate()
-            if proc.returncode == 0 and os.path.exists(out_path):
+            if proc.returncode == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 0:
                 return idx
         except Exception as e:
-            print(f"  ❌ Chunk {idx} attempt {attempt+1} failed: {e}")
+            print(f"  ❌ Chunk {idx} fallback attempt {attempt+1} failed: {e}")
         await asyncio.sleep(2)
     return None
 
