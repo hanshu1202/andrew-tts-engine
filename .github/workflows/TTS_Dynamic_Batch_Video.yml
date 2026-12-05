@@ -299,6 +299,7 @@ jobs:
               exit 1
             fi
             NOTES="🎵 Audio generated in ${{ github.event.inputs.mode }} mode"
+          fi
 
           gh release create "$TAG" "$FILE" \
             --repo hanshu1202/andrew-tts-audio \
