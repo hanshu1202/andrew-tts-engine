@@ -6,7 +6,10 @@ OUTPUT_SRT = "srt/subtitles.srt"
 OUTPUT_DIR = "output_chunks"
 INPUT_FILE = "input.txt"
 AUDIO_DIR = "audio"
-CHUNK_SIZE = 5000          # must match process_chunks.py
+
+# Import shared chunking utility
+sys.path.insert(0, os.path.dirname(__file__))
+from chunk_utils import split_text_into_chunks, MAX_CHUNK_SIZE, MAX_EXTENSION
 WORDS_PER_LINE = 8
 LINES_PER_ENTRY = 2
 CONCURRENCY = 8
@@ -363,8 +366,9 @@ async def main():
     with open(INPUT_FILE, "r", encoding="utf-8") as f:
         full_text = f.read().strip()
 
-    # Same slicing as process_chunks.py
-    all_chunks_text = [full_text[i:i + CHUNK_SIZE] for i in range(0, len(full_text), CHUNK_SIZE)]
+    # Use shared chunking utility (matches process_chunks.py)
+    chunk_data = split_text_into_chunks(full_text)
+    all_chunks_text = [c["text"] for c in chunk_data]
 
     chunks = []
     if not os.path.exists(OUTPUT_DIR):

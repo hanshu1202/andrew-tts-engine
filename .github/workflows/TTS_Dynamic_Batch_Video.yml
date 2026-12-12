@@ -47,8 +47,9 @@ jobs:
             echo "${{ github.event.inputs.text_input }}" > input.txt
           fi
 
-          CHARS=$(wc -m < input.txt)
-          TOTAL=$(( (CHARS + 4999) / 5000 ))
+          # Use shared chunking utility (word-safe boundaries, extends up to 100 chars to complete words)
+          CALC_OUTPUT=$(python3 .github/scripts/calc_chunks.py)
+          TOTAL=$(echo "$CALC_OUTPUT" | python3 -c "import sys, json; print(json.load(sys.stdin)['total_chunks'])")
           echo "total_chunks=$TOTAL" >> $GITHUB_OUTPUT
 
           MODE="${{ github.event.inputs.mode }}"
@@ -65,7 +66,7 @@ jobs:
           MATRIX=$(seq -s, 1 $WORKERS | sed 's/^/[/; s/$/]/')
           echo "worker_matrix=$MATRIX" >> $GITHUB_OUTPUT
 
-          echo "📊 Total: $CHARS chars → $TOTAL chunks"
+          echo "📊 Total: $TOTAL chunks (word-safe, max 5000+100 chars each)"
           echo "🏃 Mode: $MODE → spawning $WORKERS workers (max: $MAX_WORKERS)"
           echo "🎬 Output: ${{ github.event.inputs.output_type }}"
 

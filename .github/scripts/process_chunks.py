@@ -6,9 +6,12 @@ SUPABASE_URL = os.environ.get("SUPABASE_URL", "")
 SUPABASE_SECRET_KEY = os.environ.get("SUPABASE_SECRET_KEY", "")
 WORKER_ID = os.environ.get("WORKER_ID", "unknown")
 VOICE = "en-US-AndrewMultilingualNeural"
-CHUNK_SIZE = 5000
 BATCH_SIZE = 5
 BATCH_PAUSE = 3
+
+# Import shared chunking utility
+sys.path.insert(0, os.path.dirname(__file__))
+from chunk_utils import split_text_into_chunks, MAX_CHUNK_SIZE, MAX_EXTENSION
 
 def supabase_rpc(function_name, payload):
     """Make a Supabase RPC call and return parsed JSON or None on failure."""
@@ -164,7 +167,8 @@ async def main():
     with open("input.txt", "r", encoding="utf-8") as f:
         text = f.read().strip()
 
-    all_chunks = [text[i:i+CHUNK_SIZE] for i in range(0, len(text), CHUNK_SIZE)]
+    chunk_data = split_text_into_chunks(text)
+    all_chunks = [c["text"] for c in chunk_data]
 
     print(f"👷 Worker {WORKER_ID} starting...")
     batch_count = 0
