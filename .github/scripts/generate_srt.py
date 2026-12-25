@@ -503,8 +503,8 @@ async def main():
                 chunk_words.append({"text": w, "s": None, "e": None})
             else:
                 chunk_words.append({"text": w, "s": clock_ms + t[0] * scale, "e": clock_ms + t[1] * scale})
-        # The 5000-character split can cut a word in two; show it as one word
-        cut = idx * CHUNK_SIZE
+        # Use the shared splitter's actual boundary; exceptionally long words can still be split.
+        cut = chunk_data[idx]["start_char"]
         if (idx > 0 and idx - 1 in prev_idx and chunk_words and words
                 and 0 < cut < len(full_text) and not full_text[cut - 1].isspace()
                 and not full_text[cut].isspace()):
